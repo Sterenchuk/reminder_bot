@@ -3,6 +3,29 @@
 FastAPI + SQLite + Telegram long polling. Reminders: one-shot, daily, Mon-Fri.
 Use `/snooze ID [minutes]` to move a reminder's next run; the default is 10 minutes.
 
+## Assistant (optional)
+With `INBOX_URL` and `INBOX_KEY` set, any message that is not a `/command` goes to
+the assistant workflow in n8n, which keeps the todos and answers. With
+`WHISPER_URL` and `WHISPER_KEY` also set, voice messages are transcribed first.
+Messages wait in SQLite and are retried for about an hour if the assistant is down.
+`/list`, `/week` and `/report` ask the assistant directly, without the model. `/list`
+also shows the repeating reminders, even if the assistant is down.
+
+`/once`, `/done`, `/high`, `/normal` and `/low` are about todos. So are `/del 12` and
+`/snooze 12`. Repeating reminders stay in the bot's own database: `/add`, `/weekdays`,
+`/del r1`, `/snooze r1`. Without these settings the bot handles only its own reminders.
+
+## Calendar (optional)
+With `CALENDAR_URL` (the user's CalDAV home, for example
+`http://radicale/Oleksandr/`), `CALENDAR_USER` and `CALENDAR_PASSWORD` set, the bot
+reads all calendars of that user every 5 minutes, 30 days ahead, repeats included. It
+passes them to the assistant, so this needs `INBOX_URL` and `INBOX_KEY` too.
+
+`/week` and `/report` then show the events, only to the first chat in
+`ALLOWED_CHAT_IDS`. If an event made from a todo is deleted, moved or renamed in the
+calendar, the todo follows and the bot says so. The bot never writes to the calendar,
+n8n does. There must be a calendar named `assistant`, otherwise nothing is synced.
+
 ## Run locally
     python -m venv .venv && source .venv/bin/activate
     pip install -r requirements-dev.txt

@@ -6,9 +6,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import db
+from .assistant import AssistantClient, assistant_loop
+from .calendar_sync import CalendarSync, calendar_loop
 from .config import get_settings
 from .telegram import TelegramClient
-from .worker import poll_loop, scheduler_loop, stats
+from .worker import poll_loop, scheduler_loop, stats, utcnow
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 # httpx logs full request URLs at INFO, and the Telegram URL contains the bot token.
@@ -21,20 +23,31 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     db.init_db(settings.db_path)
     app.state.settings = settings
-    tasks, tg = [], None
+    tasks, tg, assistant, calendar = [], None, None, None
     if settings.enable_bot and settings.bot_token:
         tg = TelegramClient(settings.bot_token)
         tasks = [
             asyncio.create_task(poll_loop(tg, settings)),
             asyncio.create_task(scheduler_loop(tg, settings)),
         ]
-        log.info("bot started")
+        if settings.assistant_enabled:
+            assistant = AssistantClient(settings)
+            tasks.append(asyncio.create_task(assistant_loop(tg, assistant, settings, utcnow)))
+        if settings.calendar_enabled:
+            calendar = CalendarSync(settings)
+            tasks.append(asyncio.create_task(calendar_loop(tg, calendar, utcnow, stats)))
+        log.info("bot started (assistant: %s, voice: %s, calendar: %s)",
+                 settings.assistant_enabled, settings.voice_enabled, settings.calendar_enabled)
     else:
         log.warning("bot disabled (no BOT_TOKEN or ENABLE_BOT=0), API only")
     yield
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    if assistant:
+        await assistant.aclose()
+    if calendar:
+        await calendar.aclose()
     if tg:
         await tg.aclose()
 

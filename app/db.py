@@ -12,6 +12,15 @@ CREATE TABLE IF NOT EXISTS reminders (
     next_run  TEXT    NOT NULL    -- UTC, "YYYY-MM-DDTHH:MM:SSZ"
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_next_run ON reminders(next_run);
+-- Free text and voice waiting for the assistant (app/assistant.py).
+CREATE TABLE IF NOT EXISTS queue (
+    id        INTEGER PRIMARY KEY,   -- Telegram update_id
+    chat_id   INTEGER NOT NULL,
+    text      TEXT,                  -- NULL until a voice message is transcribed
+    file_id   TEXT,
+    attempts  INTEGER NOT NULL DEFAULT 0,
+    next_try  TEXT    NOT NULL       -- UTC, same format as next_run
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -36,6 +45,8 @@ def init_db(path: str) -> None:
         os.makedirs(folder, exist_ok=True)
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        if "actions" not in {c["name"] for c in conn.execute("PRAGMA table_info(queue)")}:
+            conn.execute("ALTER TABLE queue ADD COLUMN actions TEXT")  # JSON: a command, needs no model
 
 
 def add_reminder(path, chat_id, text, kind, at_time, next_run) -> int:
@@ -120,6 +131,36 @@ def delete_by_id(path, reminder_id) -> None:
 def count_reminders(path) -> int:
     with connect(path) as conn:
         return conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+
+
+def queue_message(path, update_id, chat_id, text, file_id, now_iso, actions=None) -> None:
+    with connect(path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO queue (id, chat_id, text, file_id, next_try, actions) VALUES (?, ?, ?, ?, ?, ?)",
+            (update_id, chat_id, text, file_id, now_iso, actions),
+        )
+
+
+def next_queued(path):
+    with connect(path) as conn:
+        return conn.execute("SELECT * FROM queue ORDER BY id LIMIT 1").fetchone()
+
+
+def set_queued_text(path, update_id, text) -> None:
+    with connect(path) as conn:
+        conn.execute("UPDATE queue SET text = ? WHERE id = ?", (text, update_id))
+
+
+def retry_queued(path, update_id, attempts, next_try) -> None:
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE queue SET attempts = ?, next_try = ? WHERE id = ?", (attempts, next_try, update_id)
+        )
+
+
+def delete_queued(path, update_id) -> None:
+    with connect(path) as conn:
+        conn.execute("DELETE FROM queue WHERE id = ?", (update_id,))
 
 
 def get_meta(path, key):

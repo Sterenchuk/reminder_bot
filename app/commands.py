@@ -55,27 +55,31 @@ def _create(path, chat_id, kind, rest, now, tz) -> str:
         run = next_occurrence(kind, hhmm, now, tz)
 
     rid = db.add_reminder(path, chat_id, body, kind, hhmm, to_iso(run))
-    return f"Saved #{rid} ({_LABEL[kind]} {hhmm}): {body}\nNext: {_fmt_local(run, tz)}"
+    return f"Saved r{rid} ({_LABEL[kind]} {hhmm}): {body}\nNext: {_fmt_local(run, tz)}"
+
+
+def format_reminders(rows, tz) -> list[str]:
+    lines = []
+    for r in rows:
+        nxt = _fmt_local(from_iso(r["next_run"]), tz)
+        lines.append(f"r{r['id']} [{_LABEL[r['kind']]} {r['at_time']}] {r['text']} (next {nxt})")
+    return lines
 
 
 def _list(path, chat_id, tz) -> str:
     rows = db.list_reminders(path, chat_id)
     if not rows:
         return "No reminders yet. Try /add 08:30 Take vitamins"
-    lines = []
-    for r in rows:
-        nxt = _fmt_local(from_iso(r["next_run"]), tz)
-        lines.append(f"#{r['id']} [{_LABEL[r['kind']]} {r['at_time']}] {r['text']} (next {nxt})")
-    return "\n".join(lines)
+    return "\n".join(format_reminders(rows, tz))
 
 
 def _delete(path, chat_id, rest) -> str:
-    rest = rest.lstrip("#")
+    rest = rest.lstrip("#rR")
     if not rest.isdigit():
         return "Usage: /del ID"
     if db.delete_reminder(path, chat_id, int(rest)):
-        return f"Deleted #{rest}"
-    return f"No reminder #{rest}"
+        return f"Deleted r{rest}"
+    return f"No reminder r{rest}"
 
 
 def _snooze_duration(value: str) -> tuple[int, int]:
@@ -106,11 +110,70 @@ def _add_months(dt: datetime, months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
+def _later(now: datetime, months: int, minutes: int, tz) -> datetime:
+    return _add_months(now.astimezone(tz), months).astimezone(now.tzinfo) + timedelta(minutes=minutes)
+
+
+def todo_action(text: str, now: datetime, tz) -> dict | str | None:
+    """A command about a todo -> the assistant's action, so it needs no model.
+
+    A string is an error for the user. None: not about a todo ("r3" is a reminder).
+    """
+    cmd, _, rest = text.strip().partition(" ")
+    cmd, parts = cmd.split("@")[0].lower(), rest.split()
+    if cmd == "/once":
+        day = parts.pop(0) if parts and _DATE.match(parts[0]) else None
+        if len(parts) < 2:
+            return "Usage: /once [YYYY-MM-DD] HH:MM text"
+        try:
+            hhmm = parse_hhmm(parts[0])
+        except ValueError:
+            return "Time must look like 08:30 (24h)."
+        body = " ".join(parts[1:])
+        if len(body) > MAX_TEXT:
+            return f"Text too long (max {MAX_TEXT} characters)."
+        try:
+            due = once_at(day, hhmm, tz) if day else next_occurrence("once", hhmm, now, tz)
+        except ValueError:
+            return "Date must look like 2026-11-02."
+        if due <= now:
+            return "That moment is already in the past."
+        return {"action": "add", "text": body, **_day_and_time(due, tz)}
+
+    simple = {"/done": "done", "/del": "drop", "/delete": "drop", "/high": "priority", "/normal": "priority", "/low": "priority"}
+    if cmd != "/snooze" and cmd not in simple:
+        return None
+    if parts and parts[0].lower().startswith("r"):
+        return None
+    number = parts[0].lstrip("#") if parts else ""
+    if not number.isdigit() or len(number) > 9 or len(parts) > (2 if cmd == "/snooze" else 1):
+        return f"Usage: {cmd} ID" + (" [duration]" if cmd == "/snooze" else "")
+    if cmd == "/snooze":
+        try:
+            due = _later(now, *_snooze_duration(parts[1] if len(parts) == 2 else "10m"), tz)
+        except ValueError:
+            return "Snooze duration must use positive values (e.g. 20m, 1h30m, 1d, 1w, 1mo)."
+        # Whole minutes, rounded up, or "now + 0:59" would be in the past.
+        return {"action": "snooze", "id": int(number), **_day_and_time(due + timedelta(seconds=59), tz)}
+    action = {"action": simple[cmd], "id": int(number)}
+    return {**action, "severity": cmd[1:]} if simple[cmd] == "priority" else action
+
+
+def _day_and_time(due: datetime, tz) -> dict:
+    local = due.astimezone(tz)
+    return {"date": local.strftime("%Y-%m-%d"), "time": local.strftime("%H:%M")}
+
+
+def add_repeating(path, chat_id, kind, hhmm, text, now, tz) -> str:
+    """A repeating reminder the assistant understood from free text or voice."""
+    return _create(path, chat_id, kind, f"{hhmm} {text[:MAX_TEXT]}", now, tz)
+
+
 def _snooze(path, chat_id, rest, now, tz) -> str:
     parts = rest.split()
     if len(parts) not in (1, 2):
         return "Usage: /snooze ID [duration]"
-    reminder_id = parts[0].lstrip("#")
+    reminder_id = parts[0].lstrip("#rR")
     if not reminder_id.isdigit():
         return "Usage: /snooze ID [duration]"
     duration = "10m"
@@ -122,11 +185,10 @@ def _snooze(path, chat_id, rest, now, tz) -> str:
         months, minutes = _snooze_duration(duration)
     except ValueError:
         return "Snooze duration must use positive values (e.g. 20m, 1h30m, 1d, 1w, 1mo)."
-    next_run = _add_months(now.astimezone(tz), months).astimezone(now.tzinfo)
-    next_run += timedelta(minutes=minutes)
+    next_run = _later(now, months, minutes, tz)
     if not db.snooze_reminder(path, chat_id, int(reminder_id), to_iso(next_run)):
-        return f"No reminder #{reminder_id}"
-    return f"Snoozed #{reminder_id} for {duration_label}. Next: {_fmt_local(next_run, tz)}"
+        return f"No reminder r{reminder_id}"
+    return f"Snoozed r{reminder_id} for {duration_label}. Next: {_fmt_local(next_run, tz)}"
 
 
 def handle_text(path: str, chat_id: int, text: str, now: datetime, tz) -> str:

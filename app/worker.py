@@ -2,8 +2,8 @@ import asyncio
 import logging
 from datetime import datetime
 
-from . import db
-from .commands import handle_text
+from . import assistant, db
+from .commands import handle_text, todo_action
 from .schedule import UTC, next_occurrence, to_iso
 
 log = logging.getLogger("worker")
@@ -51,12 +51,12 @@ async def run_due(tg, path: str, tz, now: datetime) -> int:
     return sent
 
 
-async def process_update(tg, settings, update: dict, now: datetime) -> tuple[int, str] | None:
+async def process_update(tg, settings, update: dict, now: datetime, transport=None) -> tuple[int, str] | None:
     msg = update.get("message")
-    if not msg or "text" not in msg:
+    if not msg or ("text" not in msg and "voice" not in msg):
         return None
     chat_id = msg["chat"]["id"]
-    text = msg["text"]
+    text = msg.get("text", "")
 
     if chat_id not in settings.allowed_chat_ids:
         if text.strip().lower().startswith("/start"):
@@ -67,8 +67,26 @@ async def process_update(tg, settings, update: dict, now: datetime) -> tuple[int
             )
         return None
 
-    reply = handle_text(settings.db_path, chat_id, text, now, settings.tz)
-    return (chat_id, reply)
+    if settings.assistant_enabled and not text.startswith("/"):
+        problem = assistant.accept(settings, update["update_id"], msg, now)
+        return (chat_id, problem) if problem else None
+    if not text:
+        return None
+
+    if settings.assistant_enabled:
+        command = text.strip().partition(" ")[0].split("@")[0].lower()
+        if command in ("/start", "/help"):
+            return (chat_id, assistant.HELP)
+        if command in assistant.VIEWS:
+            return (chat_id, await assistant.show(settings, chat_id, assistant.VIEWS[command], now, transport))
+        action = todo_action(text, now, settings.tz)
+        if isinstance(action, str):
+            return (chat_id, action)
+        if action:
+            assistant.accept(settings, update["update_id"], msg, now, [action])
+            return None
+
+    return (chat_id, handle_text(settings.db_path, chat_id, text, now, settings.tz))
 
 
 async def poll_loop(tg, settings) -> None:
